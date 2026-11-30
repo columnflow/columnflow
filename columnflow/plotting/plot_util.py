@@ -19,7 +19,9 @@ import order as od
 import scinum as sn
 
 from columnflow.util import maybe_import, try_int, try_complex, safe_div, UNSET
-from columnflow.hist_util import copy_axis, sum_hists, ensure_bin_exists, insert_axis_values
+from columnflow.hist_util import (
+    copy_axis, sum_hists, ensure_categorical_axis_exists, ensure_bin_exists, insert_axis_values,
+)
 from columnflow.types import TYPE_CHECKING, Iterable, Any, Callable, Sequence, Hashable, Literal
 
 np = maybe_import("numpy")
@@ -62,6 +64,7 @@ def get_cms_label(ax: plt.Axes, llabel: str) -> dict:
         "llabel": llabel,
         "fontsize": 22,
         "data": False,
+        "scilocator_adjust": False,  # prevents the automatic adjustment of the CMS label position
     }
     if "CMS" in llabel:
         cms_label_kwargs["exp"] = ""
@@ -135,11 +138,12 @@ def hists_merge_cutflow_steps(
     hists: dict,
 ) -> dict:
     """
-    Make 'step' axis uniform among a set of histograms. Takes a dict of 1D histogram
-    objects with a single 'step' axis of type *StrCategory*, computes the full list of possible
-    'step' values across all histograms, and returns a dict of histograms whose 'step' axis
-    has a corresponding, uniform structure. The values and variances inserted for missing 'step'
-    are taken from the previous existing step.
+    Make 'step' axis uniform among a set of histograms. Takes a dict of histogram
+    objects with a 'step' axis of type *StrCategory* (any other axes are left untouched),
+    computes the full list of possible 'step' values across all histograms, and returns a
+    dict of histograms whose 'step' axis has a corresponding, uniform structure. The values
+    and variances inserted for missing 'step' entries are taken from the previous existing
+    step.
     """
     # return immediately if fewer than two hists to merge
     if len(hists) < 2:
@@ -148,10 +152,10 @@ def hists_merge_cutflow_steps(
     # get histogram instances
     hist_insts = list(hists.values())
 
-    # validate inputs
-    if any(h.ndim != 1 for h in hist_insts):
+    # validate inputs: every histogram must have a "step" axis
+    if any("step" not in h.axes.name for h in hist_insts):
         raise ValueError(
-            "cannot merge cutflow steps: histograms must be one-dimensional",
+            "cannot merge cutflow steps: all histograms must have a 'step' axis",
         )
 
     # ensure step structure is uniform by taking a linear
@@ -165,12 +169,12 @@ def hists_merge_cutflow_steps(
         hist_insts_merged.append(hist_row)
 
     # fill missing entries from preceding steps
-    merged_steps = list(hist_insts_merged[0].axes[0])
+    merged_steps = list(hist_insts_merged[0].axes["step"])
     for hist_inst, hist_inst_merged in zip(hist_insts, hist_insts_merged):
         last_step = merged_steps[0]
         for merged_step in merged_steps[1:]:
-            if merged_step not in hist_inst.axes[0]:
-                hist_inst_merged[merged_step] = hist_inst_merged[last_step]
+            if merged_step not in hist_inst.axes["step"]:
+                hist_inst_merged[{"step": merged_step}] = hist_inst_merged[{"step": last_step}].view(flow=True)
             else:
                 last_step = merged_step
 
@@ -180,7 +184,6 @@ def hists_merge_cutflow_steps(
         for k, h in zip(hists, hist_insts_merged)
     }
 
-    # return
     return hists
 
 
@@ -584,6 +587,7 @@ def prepare_stack_plot_config(
             line_hide_stat_errors.append(proc_hide_stat_errors)
         else:
             mc_hists.append(remove_residual_axis_single(h, "shift", select_value=default_shift))
+            mc_syst_hists.append(ensure_categorical_axis_exists(h, "shift", default_shift))
             mc_colors.append(process_inst.color1)
             mc_edgecolors.append(process_inst.color2)
             mc_labels.append(process_inst.label)
@@ -709,7 +713,7 @@ def prepare_stack_plot_config(
             }
 
     # draw systematic error for stack
-    draw_syst_errors = bool(mc_syst_hists and h_mc_stack is not None)
+    draw_syst_errors = bool(mc_syst_hists and h_mc_stack is not None) and len(shift_insts) > 1
     if draw_syst_errors:
         mc_norm = shape_norm_func(h_mc, shape_norm)
         # when merging stat and syst errors, add a fake shift inst and extend shift axes of histograms to include it

@@ -72,6 +72,10 @@ def plot_variable_stack(
     if kwargs.get("remove_negative", None):
         hists = remove_negative_contributions(hists)
 
+    if len(shift_insts) == 1:
+        # when there is exactly one shift bin, we can remove the shift axis
+        hists = remove_residual_axis(hists, "shift")
+
     # process scaling
     hists = apply_process_scaling(hists)
 
@@ -87,10 +91,7 @@ def plot_variable_stack(
     if density:
         hists = apply_density(hists, density)
 
-    if len(shift_insts) == 1:
-        # when there is exactly one shift bin, we can remove the shift axis
-        hists = remove_residual_axis(hists, "shift")
-    else:
+    if len(shift_insts) > 1:
         # remove shift axis of histograms that are not to be stacked
         unstacked_hists = {
             proc_inst: h
@@ -245,7 +246,12 @@ def plot_variable_variants(
     default_style_config["rax_cfg"]["ylim"] = (0.0, 1.1)
     default_style_config["rax_cfg"]["ylabel"] = "Step / Initial"
 
-    style_config = law.util.merge_dicts(default_style_config, style_config, deep=True)
+    style_config = law.util.merge_dicts(
+        default_style_config,
+        variable_style_config[variable_inst],
+        style_config,
+        deep=True,
+    )
     if shape_norm:
         style_config["ax_cfg"]["ylabel"] = "Normalized entries"
 
@@ -377,6 +383,9 @@ def plot_cutflow(
     TODO.
     """
     hists = remove_residual_axis(hists, "shift")
+
+    # collapse any axes other than "step", so downstream code gets the 1D step histograms it expects
+    hists = {p: h.project("step") for p, h in hists.items()}
 
     hists, process_style_config = apply_process_settings(hists, process_settings)
     hists = apply_process_scaling(hists)
