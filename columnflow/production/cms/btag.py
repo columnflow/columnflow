@@ -379,6 +379,19 @@ class BTagWPSFConfig(TAFConfig):
     weight_name: str = "btag_weight"
     # mapping of systematic variations to postfixes to be added to the weight name
     systs: dict[str, str] = dataclasses.field(default_factory=dict)
+    # optional name of a separate correction for light-flavor jets (hadronFlavour < heavy_flavor_min), e.g.
+    # "UParTAK4_light"; when set, *correction_set* is only used for heavy-flavor jets (e.g. "UParTAK4_comb")
+    # (see "scale factor recommendations for event reweighting" in ref 1 below)
+    correction_set_light: str | None = None
+    # minimum hadronFlavour value of jets that are treated as heavy-flavor jets, only used with correction_set_light
+    heavy_flavor_min: int = 4
+    # mapping of postfixes to be added to the weight name to pairs of (heavy, light) systematic variations, allowing
+    # heavy- and light-flavor scale factors to be varied independently, e.g.
+    # {"hf_up": ("up", "central"), "lf_up": ("central", "up")}; only used with correction_set_light
+    systs_hl: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
+    # optional name of a correction providing working point thresholds (e.g. "UParTAK4_wp_values") that are compared
+    # to the values configured in *btag_wps*
+    wp_values_correction_set: str | None = None
     # a function that, given a dataset_inst, returns other dataset_inst's (or their names) whose counting histograms
     # should be summed, can also be a sequence of lists containing dataset_inst's (converted to callable in init)
     # (see "binning recommendations" in ref 1 below)
@@ -389,6 +402,10 @@ class BTagWPSFConfig(TAFConfig):
     ) = None
 
     def __post_init__(self) -> None:
+        # heavy/light systematics require a separate light-flavor correction
+        if self.systs_hl and not self.correction_set_light:
+            raise ValueError(f"{self.__class__.__name__}: systs_hl requires correction_set_light to be set")
+
         # ensure group_datasets is always a callable
         if not self.dataset_groups:
             self.dataset_groups = lambda dataset_inst: [dataset_inst]
@@ -443,6 +460,30 @@ def btag_wp_weights(
 
     *get_btag_wp_sf_config* can be adapted in a subclass in case it is stored differently in the config.
 
+    Optionally, separate scale factor corrections for heavy- and light-flavor jets can be used (e.g. from the official
+    BTV file) by setting *correction_set_light* in addition to *correction_set*, with independent heavy- and
+    light-flavor variations configured through *systs_hl*:
+
+    .. code-block:: python
+
+        cfg.x.btag_wp_sf_config = BTagWPSFConfig(
+            jet_name="Jet",
+            btag_column="btagUParTAK4B",
+            correction_set="UParTAK4_comb",
+            correction_set_light="UParTAK4_light",
+            wp_values_correction_set="UParTAK4_wp_values",
+            systs_hl={
+                "hf_up": ("up", "central"),
+                "hf_down": ("down", "central"),
+                "lf_up": ("central", "up"),
+                "lf_down": ("central", "down"),
+            },
+        )
+
+    In both cases, the per-jet factor for jets between working points k and k+1 is
+    (SF_k * eff_k - SF_k+1 * eff_k+1) / (eff_k - eff_k+1), which is equivalent to the ratio P(DATA) / P(MC) in ref 1.
+    Non-positive denominators and per-jet factors are replaced by 1.
+
     Resources:
         1. https://btv-wiki.docs.cern.ch/PerformanceCalibration/fixedWPSFRecommendations/#recommendations-for-fixed-working-point-sfs  # noqa
         2. https://cms-analysis-corrections.docs.cern.ch/corrections_era/Run3-24CDEReprocessingFGHIPrompt-Summer24-NanoAODv15/BTV/2026-01-30/#btagging_preliminaryjsongz  # noqa
@@ -454,11 +495,42 @@ def btag_wp_weights(
     abs_eta = abs(events[self.cfg.jet_name].eta[jet_mask])
     pt = events[self.cfg.jet_name].pt[jet_mask]
 
+    # helper to evaluate scale factors, optionally with separate heavy- and light-flavor corrections
+    def get_sf(variable_map: dict[str, ak.Array], syst_light: str | None) -> ak.Array:
+        # single correction for all flavors
+        if self.btag_wp_sf_corrector_light is None:
+            return self.btag_wp_sf_corrector(
+                *(variable_map[inp.name] for inp in self.btag_wp_sf_corrector.inputs),
+            )
+
+        # evaluate heavy and light corrections on flat arrays and merge them per jet
+        counts = ak.num(variable_map["pt"], axis=1)
+        flat_map = {
+            key: (ak.to_numpy(ak.flatten(value, axis=1)) if isinstance(value, ak.Array) else value)
+            for key, value in variable_map.items()
+        }
+        heavy_mask = flat_map["flavor"] >= self.cfg.heavy_flavor_min
+        sf_flat = np.ones(len(heavy_mask), dtype=np.float64)
+        for mask, corrector, syst in [
+            (heavy_mask, self.btag_wp_sf_corrector, variable_map["systematic"]),
+            (~heavy_mask, self.btag_wp_sf_corrector_light, syst_light),
+        ]:
+            if not np.any(mask):
+                continue
+            _map = {
+                key: (value[mask] if isinstance(value, np.ndarray) else value)
+                for key, value in flat_map.items()
+            }
+            _map["systematic"] = syst
+            sf_flat[mask] = corrector(*(_map[inp.name] for inp in corrector.inputs))
+        return ak.unflatten(sf_flat, counts)
+
     # helpers to get the sf and efficiencies
     def get_sf_and_eff(
         wp: str,
         variable_map: dict[str, ak.Array],
         check_zeros: bool,
+        syst_light: str | None = None,
     ) -> tuple[ak.Array, ak.Array]:
         variable_map = variable_map.copy()
 
@@ -466,9 +538,7 @@ def btag_wp_weights(
         variable_map["working_point"] = self.convert_wp_str[wp]
 
         # get scale factor
-        sf = self.btag_wp_sf_corrector(
-            *(variable_map[inp.name] for inp in self.btag_wp_sf_corrector.inputs),
-        )
+        sf = get_sf(variable_map, syst_light)
 
         # add further variables needed by the efficiency corrector
         variable_map["wp"] = wp
@@ -512,8 +582,11 @@ def btag_wp_weights(
 
         return sf, eff
 
-    # helper to create and store the weight
-    def add_wp_weight(syst_name: str, column_name: str) -> ak.Array:
+    # helper to create and store the weight, syst_light is only used with separate light-flavor corrections
+    def add_wp_weight(syst_name: str, column_name: str, syst_light: str | None = None) -> ak.Array:
+        if syst_light is None:
+            syst_light = syst_name
+
         # initialize b-tag event weight with ones
         btag_weight = ak.ones_like(events.event, dtype=np.float32)
 
@@ -536,14 +609,14 @@ def btag_wp_weights(
 
             # handle three cases for sf calculation
             if lower_key is None:  # jets that fail lowest WP
-                sf_fail, wp_eff_fail = get_sf_and_eff(upper_key, variable_map, False)
+                sf_fail, wp_eff_fail = get_sf_and_eff(upper_key, variable_map, False, syst_light)
                 sf_pass, wp_eff_pass = 1.0, 1.0
             elif upper_key is None:  # jets that pass highest WP
                 sf_fail, wp_eff_fail = 0.0, 0.0
-                sf_pass, wp_eff_pass = get_sf_and_eff(lower_key, variable_map, True)
+                sf_pass, wp_eff_pass = get_sf_and_eff(lower_key, variable_map, True, syst_light)
             else:  # jets that pass one WP but fail the next one
-                sf_fail, wp_eff_fail = get_sf_and_eff(upper_key, variable_map, False)
-                sf_pass, wp_eff_pass = get_sf_and_eff(lower_key, variable_map, True)
+                sf_fail, wp_eff_fail = get_sf_and_eff(upper_key, variable_map, False, syst_light)
+                sf_pass, wp_eff_pass = get_sf_and_eff(lower_key, variable_map, True, syst_light)
 
             # calculate scale factor term per jet, depending on WP efficiency
             denominator = wp_eff_pass - wp_eff_fail
@@ -566,6 +639,9 @@ def btag_wp_weights(
     if task.global_shift_inst.is_nominal:
         for syst_name, col_postfix in self.cfg.systs.items():
             events = add_wp_weight(syst_name, f"{self.cfg.weight_name}_{col_postfix}")
+        # independent heavy- and light-flavor variations
+        for col_postfix, (syst_heavy, syst_light) in self.cfg.systs_hl.items():
+            events = add_wp_weight(syst_heavy, f"{self.cfg.weight_name}_{col_postfix}", syst_light=syst_light)
 
     return events
 
@@ -613,6 +689,8 @@ def btag_wp_weights_post_init(self: Producer, task: law.Task, **kwargs) -> None:
     # produce varied weights only when the nominal shift is requested
     if task.global_shift_inst.is_nominal:
         for col_postfix in self.cfg.systs.values():
+            self.produces.add(f"{self.cfg.weight_name}_{col_postfix}")
+        for col_postfix in self.cfg.systs_hl:
             self.produces.add(f"{self.cfg.weight_name}_{col_postfix}")
 
 
@@ -664,7 +742,14 @@ def btag_wp_weights_setup(
 
     # load the btag sf corrector
     btag_wp_file = self.get_btag_wp_file(reqs["external_files"].files)
-    self.btag_wp_sf_corrector = load_correction_set(btag_wp_file)[self.cfg.correction_set]
+    btag_wp_cset = load_correction_set(btag_wp_file)
+    self.btag_wp_sf_corrector = btag_wp_cset[self.cfg.correction_set]
+    # optional separate light-flavor corrector
+    self.btag_wp_sf_corrector_light = (
+        btag_wp_cset[self.cfg.correction_set_light]
+        if self.cfg.correction_set_light
+        else None
+    )
 
     # load the count histograms and compute efficiencies
     counts = sum_hists([
@@ -709,3 +794,14 @@ def btag_wp_weights_setup(
         ((k.lower(), v) for k, v in self.cfg.btag_wps.items()),
         key=(lambda tpl: tpl[1]),
     ))
+
+    # optionally cross-check the configured thresholds with those stored in the correction file
+    if self.cfg.wp_values_correction_set:
+        wp_values_corrector = btag_wp_cset[self.cfg.wp_values_correction_set]
+        for wp, value in self.sorted_wps.items():
+            ref_value = wp_values_corrector.evaluate(self.convert_wp_str[wp])
+            if not np.isclose(value, ref_value, rtol=0.0, atol=1e-4):
+                raise ValueError(
+                    f"configured threshold {value} for b-tag working point '{wp}' does not match the value "
+                    f"{ref_value} in correction '{self.cfg.wp_values_correction_set}'",
+                )
